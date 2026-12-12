@@ -204,8 +204,17 @@ jobs:
         # makes nanocct resolve its symbols against cadquery-ocp (wrong
         # geometry types) and exhausts Node's heap. The binding each branch
         # needs is resolved below rather than assumed from its name.
-        branch: ["dev", "stable"]
+        include:
+          # The test suite needs ~20 min per branch on a CI runner, and the
+          # stable branch also exercises the slower Debug OCCT build. Cap each
+          # job at roughly 3x its usual duration so a hang fails fast instead
+          # of running for hours.
+          - branch: "dev"
+            job_timeout: 70
+          - branch: "stable"
+            job_timeout: 90
     name: "test_build123d_integration (${{ matrix.branch }})"
+    timeout-minutes: "${{ matrix.job_timeout }}"
     steps:
       - uses: "actions/checkout@v7"
 
@@ -258,15 +267,17 @@ jobs:
           pip install pytest pytest-benchmark iniconfig pyparsing svgwrite pluggy
 
           # XXX: There is a bug causing async tests to stop at a random point,
-          # so retry until the output contains the proper completion statement
-          max_retries=10
+          # so retry until the output contains the proper completion statement.
+          # An attempt needs ~20 min on a CI runner, so 35 min leaves room for
+          # slower runs; the job-level cap above bounds the total time.
+          max_retries=3
           attempt=1
           while [ $attempt -le $max_retries ]; do
             echo "Starting attempt $attempt/$max_retries for branch $BRANCH"
             rm -f "test-$BRANCH.log"
 
             # Run test.py with timeout and kill-after to never get stuck
-            if FORCE_COLOR=1 PYTHONUNBUFFERED=1 timeout -k 30s 20m python -u test.py "$BRANCH" 2>&1 | tee "test-$BRANCH.log"; then
+            if FORCE_COLOR=1 PYTHONUNBUFFERED=1 timeout -k 30s 35m python -u test.py "$BRANCH" 2>&1 | tee "test-$BRANCH.log"; then
               if grep -q "All tests passed successfully!" "test-$BRANCH.log"; then
                 echo "Tests finished successfully on attempt $attempt"
                 exit 0
