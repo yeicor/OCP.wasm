@@ -195,10 +195,21 @@ jobs:
   test_build123d_integration:
     needs: "build_wheels"
     runs-on: "ubuntu-24.04"
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep one branch per job: dev needs nanocct while stable needs
+        # cadquery-ocp, and a Pyodide venv preloads every shared library in
+        # site-packages. Having both OCCT bindings loaded in one process makes
+        # nanocct resolve its symbols against cadquery-ocp (wrong geometry
+        # types) and doubles memory use until Node runs out of heap.
+        branch: ["dev", "stable"]
+    name: "test_build123d_integration (${{ matrix.branch }})"
     steps:
       - uses: "actions/checkout@v7"
 
-      - uses: "actions/download-artifact@v8"
+      - if: "matrix.branch == 'stable'"
+        uses: "actions/download-artifact@v8"
         with:
           pattern: "wheel-*-Debug" # Debug wheels have better crash reporting, so we prefer them for testing
           path: "_wheels"
@@ -214,6 +225,8 @@ jobs:
 
       - working-directory: "build123d"
         shell: bash
+        env:
+          BRANCH: "${{ matrix.branch }}"
         run: |
           set -ex -o pipefail
 
@@ -223,58 +236,44 @@ jobs:
           pyodide venv .venv-pyodide
           . .venv-pyodide/bin/activate
 
-          function run_tests() {
-            local branch="$1"
-            echo "Testing build123d branch: $branch"
-
-            # Reinitialize venv for each branch to avoid version conflicts and partial-install corruption
-            type deactivate >/dev/null 2>&1 && deactivate || true
-            [ -f .venv-pyodide/bin/activate ] && rm -rf .venv-pyodide/
-            pyodide venv .venv-pyodide
-            . .venv-pyodide/bin/activate
-
+          if [ "$BRANCH" = "stable" ]; then
             # Install the just-built wheels and keep them: the integration tests
             # below exercise these exact binaries instead of downloading releases.
-            # build123d dev additionally needs a nanocct wasm wheel, which the
-            # bootstrap downloads (this variable only affects the OCP wheels).
             for whl in ../_wheels/*.whl; do
                 pip install "$whl"
             done
-            pip install pytest pytest-benchmark iniconfig pyparsing svgwrite pluggy
+            # Use the wheels installed above instead of downloading releases.
             export _build123d_bootstrap_skip_ocp_install=true
+          fi
+          # build123d dev instead needs nanocct (and lib3mf) wasm wheels, which
+          # the bootstrap resolves automatically.
+          pip install pytest pytest-benchmark iniconfig pyparsing svgwrite pluggy
 
-            # XXX: There is a bug causing async tests to stop at a random point,
-            # so retry until the output contains the proper completion statement
-            local max_retries=10
-            local attempt=1
-            while [ $attempt -le $max_retries ]; do
-              echo "Starting attempt $attempt/$max_retries for branch $branch"
-              rm -f "test-$branch.log"
+          # XXX: There is a bug causing async tests to stop at a random point,
+          # so retry until the output contains the proper completion statement
+          max_retries=10
+          attempt=1
+          while [ $attempt -le $max_retries ]; do
+            echo "Starting attempt $attempt/$max_retries for branch $BRANCH"
+            rm -f "test-$BRANCH.log"
 
-              # Run test.py with timeout and kill-after to never get stuck
-              if FORCE_COLOR=1 PYTHONUNBUFFERED=1 timeout -k 30s 20m python -u test.py "$branch" 2>&1 | tee "test-$branch.log"; then
-                if grep -q "All tests passed successfully!" "test-$branch.log"; then
-                  echo "Tests finished successfully on attempt $attempt"
-                  return 0
-                fi
+            # Run test.py with timeout and kill-after to never get stuck
+            if FORCE_COLOR=1 PYTHONUNBUFFERED=1 timeout -k 30s 20m python -u test.py "$BRANCH" 2>&1 | tee "test-$BRANCH.log"; then
+              if grep -q "All tests passed successfully!" "test-$BRANCH.log"; then
+                echo "Tests finished successfully on attempt $attempt"
+                exit 0
               fi
-              echo "Retrying failed test execution ($attempt/$max_retries)"
-              attempt=$((attempt + 1))
-            done
-            echo "Error: test completion marker missing after $max_retries retries"
-            return 1
-          }
-
-          echo "### Running dev test"
-          run_tests dev
-
-          echo "### Running stable test"
-          run_tests stable
+            fi
+            echo "Retrying failed test execution ($attempt/$max_retries)"
+            attempt=$((attempt + 1))
+          done
+          echo "Error: test completion marker missing after $max_retries retries"
+          exit 1
 
       - uses: "actions/upload-artifact@v7"
         if: "always()"
         with:
-          name: "test-build123d-integration-log"
+          name: "test-build123d-integration-log-${{ matrix.branch }}"
           path: "build123d/test-*.log"
 
   deploy_to_pypi:
