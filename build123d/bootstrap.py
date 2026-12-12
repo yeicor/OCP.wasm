@@ -1249,6 +1249,51 @@ async def _call_hook(hook: Any) -> None:
         await result
 
 
+async def _resolve_install_plan(build123d_ref: str) -> InstallPlan:
+    """Resolve *build123d_ref* to an install plan without installing anything."""
+
+    if build123d_ref in {"stable", "github:stable"}:
+        logger.debug("Resolving latest stable build123d version")
+
+        latest = (await _get_pypi_json("build123d"))["info"]["version"]
+
+        build123d_ref = latest if build123d_ref == "stable" else f"github:v{latest}"
+
+        logger.debug(
+            "Resolved stable ref to %s",
+            build123d_ref,
+        )
+
+    if build123d_ref.startswith("github:"):
+        return await _resolve_github_plan(build123d_ref.removeprefix("github:"))
+
+    try:
+        return await _resolve_pypi_plan(build123d_ref)
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve %s on PyPI (%s); falling back to GitHub",
+            build123d_ref,
+            exc,
+        )
+
+        return await _resolve_github_plan(build123d_ref)
+
+
+async def resolve_binding(build123d_ref: str = "stable") -> str:
+    """Return the OCCT binding used by *build123d_ref*.
+
+    Resolves the reference exactly like :func:`bootstrap` but installs
+    nothing, and returns ``"nanocct"`` or ``"ocp"``. Note that the two
+    bindings cannot share one Pyodide runtime: the runtime preloads every
+    shared library in site-packages, so nanocct ends up resolving its OCCT
+    symbols against cadquery-ocp when both are present.
+    """
+
+    plan = await _resolve_install_plan(build123d_ref)
+
+    return "nanocct" if "nanocct" in plan.ocp_specifiers else "ocp"
+
+
 async def bootstrap(
     build123d_ref: str = "stable",
     debug: bool = False,
@@ -1326,31 +1371,7 @@ async def bootstrap(
             constraint_lines,
         )
 
-    if build123d_ref in {"stable", "github:stable"}:
-        logger.debug("Resolving latest stable build123d version")
-
-        latest = (await _get_pypi_json("build123d"))["info"]["version"]
-
-        build123d_ref = latest if build123d_ref == "stable" else f"github:v{latest}"
-
-        logger.debug(
-            "Resolved stable ref to %s",
-            build123d_ref,
-        )
-
-    if build123d_ref.startswith("github:"):
-        plan = await _resolve_github_plan(build123d_ref.removeprefix("github:"))
-    else:
-        try:
-            plan = await _resolve_pypi_plan(build123d_ref)
-        except Exception as exc:
-            logger.warning(
-                "Could not resolve %s on PyPI (%s); falling back to GitHub",
-                build123d_ref,
-                exc,
-            )
-
-            plan = await _resolve_github_plan(build123d_ref)
+    plan = await _resolve_install_plan(build123d_ref)
 
     cleanup_mocks = await _install_ocp_wasm_wheels(
         plan.ocp_specifiers,
