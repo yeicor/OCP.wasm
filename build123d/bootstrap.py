@@ -33,6 +33,22 @@ _OCP_VARIANTS: list[tuple[str, list[str]]] = [
     ("lib3mf", ["lib3mf", "py-lib3mf"]),
 ]
 
+# build123d's dev branch uses nanocct instead of cadquery-ocp. Pyodide
+# cannot install the desktop nanocct wheels from PyPI, so until upstream
+# publishes a wasm32 wheel with a release, this wheel (built by the
+# upstream "Build wheels" workflow) is the fallback. Once a release or
+# PyPI file carries a pyemscripten_*_wasm32 wheel it is preferred
+# automatically; this entry can then be removed.
+_NANOCCT_WASM_FALLBACK = {
+    "version": "8.0.2.1",
+    "url": (
+        "https://github.com/yeicor/OCP.wasm/releases/download/"
+        "nanocct-wasm-8.0.2.1/"
+        "nanocct-8.0.2.1-cp312-abi3-pyemscripten_2026_0_wasm32.whl"
+    ),
+    "sha256": "5b7f90fa3d38a0ff1bb79e2e645e12caaeeadf74241d584558aa94735cb7838e",
+}
+
 _PYPI_JSON_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -248,7 +264,7 @@ async def _get_pypi_json(
 def _extract_ocp_specifiers(
     requirements: Iterable[str],
 ) -> dict[str, str]:
-    """Extract OCP-related requirement specifiers."""
+    """Extract OCP/nanocct requirement specifiers."""
 
     ocp_specifiers: dict[str, str] = {}
 
@@ -266,7 +282,10 @@ def _extract_ocp_specifiers(
             req,
         )[0].strip()
 
-        for canonical, variants in _OCP_VARIANTS:
+        for canonical, variants in [
+            *_OCP_VARIANTS,
+            ("nanocct", ["nanocct"]),
+        ]:
             if req_name in variants:
                 suffix = req[len(req_name) :].lstrip()
 
@@ -505,8 +524,15 @@ def _installed_ocp_versions() -> dict[str, str]:
 
     versions = {}
 
-    for canonical_name, _ in _OCP_VARIANTS:
-        wheel_name = f"{canonical_name}-OCP.wasm"
+    for canonical_name, _ in [
+        *_OCP_VARIANTS,
+        ("nanocct", []),
+    ]:
+        wheel_name = (
+            "nanocct"
+            if canonical_name == "nanocct"
+            else f"{canonical_name}-OCP.wasm"
+        )
 
         try:
             versions[canonical_name] = importlib.metadata.version(wheel_name)
@@ -644,7 +670,12 @@ async def _create_ocp_mock_packages():
     for canonical_name, mock_names in _OCP_VARIANTS:
         wheel_name = f"{canonical_name}-OCP.wasm"
 
-        version = importlib.metadata.version(wheel_name)
+        try:
+            version = importlib.metadata.version(wheel_name)
+        except importlib.metadata.PackageNotFoundError:
+            # build123d dev uses nanocct and therefore only needs lib3mf.
+            logger.debug("%s not installed; skipping its mock packages", wheel_name)
+            continue
 
         for mock_name in mock_names:
             mocked_packages.append(mock_name)
@@ -671,13 +702,249 @@ async def _create_ocp_mock_packages():
     return cleanup
 
 
+def _version_satisfies(version: str, specifier: str, *, prereleases: bool = False) -> bool:
+    """Return whether *version* matches *specifier*."""
+
+    import packaging.specifiers
+    import packaging.version
+
+    try:
+        return packaging.version.Version(version) in packaging.specifiers.SpecifierSet(
+            specifier or "",
+            prereleases=prereleases,
+        )
+    except Exception:
+        return False
+
+
+def _requirement_needs_reinstall(requirement: str) -> bool:
+    """Return whether *requirement* pins an installed package to another version."""
+
+    import packaging.requirements
+
+    try:
+        req = packaging.requirements.Requirement(requirement)
+    except Exception:
+        return False
+
+    if not req.specifier:
+        return False
+
+    if req.marker is not None and not req.marker.evaluate():
+        return False
+
+    try:
+        installed = importlib.metadata.version(req.name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+    return not _version_satisfies(installed, str(req.specifier), prereleases=True)
+
+
+def _is_nanocct_wasm_wheel(filename: str) -> bool:
+    """Return whether *filename* is a PyEmscripten wasm32 nanocct wheel."""
+
+    return (
+        filename.startswith("nanocct-")
+        and filename.endswith(".whl")
+        and "pyemscripten" in filename
+        and "wasm32" in filename
+    )
+
+
+async def _resolve_nanocct_wasm_url(
+    specifier: str,
+    *,
+    debug: bool = False,
+) -> tuple[str | None, str | None]:
+    """Find a matching nanocct wasm32 wheel URL and optional sha256."""
+
+    import packaging.version
+
+    candidates: list[tuple[packaging.version.Version, str]] = []
+    pypi_error: Exception | None = None
+
+    try:
+        data = await _get_pypi_json("nanocct")
+
+        for version, files in data.get("releases", {}).items():
+            if not _version_satisfies(version, specifier, prereleases=debug):
+                continue
+
+            for file in files:
+                if file.get("yanked"):
+                    continue
+
+                if _is_nanocct_wasm_wheel(file.get("filename", "")):
+                    candidates.append(
+                        (packaging.version.Version(version), file["url"])
+                    )
+    except Exception as exc:
+        pypi_error = exc
+        logger.debug("Could not query PyPI for nanocct wasm wheels: %s", exc)
+
+    try:
+        response = await _fetch(
+            "https://api.github.com/repos/build123d/nanocct/releases?per_page=30"
+        )
+
+        releases = await response.json()
+
+        for release in releases:
+            version = (release.get("tag_name") or "").lstrip("v")
+
+            if not _version_satisfies(version, specifier, prereleases=debug):
+                continue
+
+            for asset in release.get("assets", []):
+                if _is_nanocct_wasm_wheel(asset.get("name", "")):
+                    candidates.append(
+                        (
+                            packaging.version.Version(version),
+                            asset["browser_download_url"],
+                        )
+                    )
+    except Exception as exc:
+        logger.debug(
+            "Could not query GitHub releases for nanocct wasm wheels: %s",
+            exc,
+        )
+
+    fallback_version = _NANOCCT_WASM_FALLBACK["version"]
+    best: tuple[packaging.version.Version, str, str | None] | None = None
+
+    if candidates:
+        version, url = max(candidates, key=lambda item: item[0])
+        best = (version, url, None)
+
+    if _version_satisfies(fallback_version, specifier, prereleases=debug):
+        fallback = (
+            packaging.version.Version(fallback_version),
+            _NANOCCT_WASM_FALLBACK["url"],
+            _NANOCCT_WASM_FALLBACK["sha256"],
+        )
+
+        if best is None or fallback[0] > best[0]:
+            logger.info(
+                "No newer published nanocct wasm wheel matches %r; "
+                "using the pinned fallback %s",
+                specifier,
+                fallback_version,
+            )
+            best = fallback
+
+    if best is not None:
+        _, url, sha256 = best
+        logger.info("Using nanocct wasm wheel from %s", url)
+        return url, sha256
+
+    if pypi_error is not None:
+        logger.warning("PyPI lookup for nanocct failed: %s", pypi_error)
+
+    return None, None
+
+
+async def _install_nanocct_wasm(
+    specifier: str,
+    *,
+    constraints: Sequence[str] | None = None,
+    debug: bool = False,
+) -> None:
+    """Install a nanocct wheel matching *specifier*."""
+
+    installed_version = _installed_ocp_versions().get("nanocct")
+
+    if installed_version and _version_satisfies(
+        installed_version,
+        specifier,
+        prereleases=debug,
+    ):
+        logger.debug("nanocct %s already satisfies %r", installed_version, specifier)
+        return
+
+    if os.environ.get("_build123d_bootstrap_skip_nanocct_install", None) is not None:
+        logger.warning(
+            "Skipping nanocct wheel installation due to environment variable",
+        )
+        return
+
+    if not _platform_is_emscripten():
+        await _platform_install(
+            f"nanocct{specifier}",
+            constraints=constraints,
+            reinstall=True,
+        )
+        return
+
+    url, expected_sha256 = await _resolve_nanocct_wasm_url(
+        specifier,
+        debug=debug,
+    )
+
+    if url is None:
+        raise RuntimeError(
+            "No WebAssembly wheel of nanocct matches the requirement "
+            f"nanocct{specifier}. Upstream publishes wasm32 wheels with its "
+            "GitHub releases; see "
+            "https://github.com/build123d/nanocct/releases"
+        )
+
+    logger.info("Downloading nanocct wasm wheel from %s", url)
+
+    wheel_bytes = await _fetch_bytes(url)
+
+    if expected_sha256:
+        import hashlib
+
+        actual_sha256 = hashlib.sha256(wheel_bytes).hexdigest()
+
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(
+                "nanocct wasm wheel checksum mismatch: "
+                f"expected {expected_sha256}, got {actual_sha256}"
+            )
+
+    import urllib.parse
+
+    wheel_name = os.path.basename(urllib.parse.urlparse(url).path)
+
+    if not wheel_name.endswith(".whl"):
+        wheel_name = (
+            f"nanocct-{_NANOCCT_WASM_FALLBACK['version']}"
+            "-cp312-abi3-pyemscripten_2026_0_wasm32.whl"
+        )
+
+    wheel_dir = tempfile.mkdtemp(prefix="nanocct-")
+    wheel_path = os.path.join(wheel_dir, wheel_name)
+
+    try:
+        with open(wheel_path, "wb") as f:
+            f.write(wheel_bytes)
+
+        await _platform_install(
+            f"emfs:{wheel_path}",
+            constraints=constraints,
+            reinstall=True,
+        )
+    finally:
+        try:
+            os.unlink(wheel_path)
+        except FileNotFoundError:
+            pass
+
+        try:
+            os.rmdir(wheel_dir)
+        except OSError:
+            pass
+
+
 async def _install_ocp_wasm_wheels(
     ocp_specifiers: Mapping[str, str],
     *,
     constraints: Sequence[str] | None = None,
     debug: bool = False,
 ):
-    """Install OCP WASM wheels and create Pyodide mock packages."""
+    """Install OCP/nanocct WASM wheels and create Pyodide mock packages."""
 
     await _platform_install(
         "packaging",
@@ -685,15 +952,28 @@ async def _install_ocp_wasm_wheels(
     )
 
     logger.info(
-        "Installing OCP WASM wheels (debug=%s)",
+        "Installing OCP/nanocct WASM wheels (debug=%s)",
         debug,
     )
+
+    if "nanocct" in ocp_specifiers:
+        await _install_nanocct_wasm(
+            ocp_specifiers["nanocct"],
+            constraints=constraints,
+            debug=debug,
+        )
+
+    ocp_requirements = {
+        name: specifier
+        for name, specifier in ocp_specifiers.items()
+        if name != "nanocct"
+    }
 
     installed = _installed_ocp_versions()
 
     if _ocp_versions_satisfy(
         installed,
-        ocp_specifiers,
+        ocp_requirements,
     ):
         return await _create_ocp_mock_packages()
 
@@ -707,7 +987,10 @@ async def _install_ocp_wasm_wheels(
     install_reqs = []
 
     for canonical_name, _ in _OCP_VARIANTS:
-        spec = ocp_specifiers.get(
+        if canonical_name not in ocp_requirements:
+            continue
+
+        spec = ocp_requirements.get(
             canonical_name,
             "",
         )
@@ -723,11 +1006,12 @@ async def _install_ocp_wasm_wheels(
 
         install_reqs.append(f"{wheel_name}{spec}")
 
-    await _platform_install(
-        install_reqs,
-        constraints=constraints,
-        reinstall=True,
-    )
+    if install_reqs:
+        await _platform_install(
+            install_reqs,
+            constraints=constraints,
+            reinstall=True,
+        )
 
     return await _create_ocp_mock_packages()
 
@@ -808,17 +1092,23 @@ async def _install_from_github(
             deps += optional.get("benchmark", [])
 
         install_reqs: list[str] = []
+        reinstall_reqs: list[str] = []
 
         for dep in deps:
             dep = dep.strip()
             if not dep:
                 continue
 
-            import re
-            dep_name = re.split(r"[><=~!\s;]", dep, maxsplit=1)[0].strip().lower().replace("_", "-")
+            dep_name = re.split(
+                r"[><=~!\s;]",
+                dep,
+                maxsplit=1,
+            )[0].strip().lower().replace("_", "-")
+
             if (
                 dep_name.startswith("lib3mf")
                 or dep_name.startswith("cadquery-ocp")
+                or dep_name.startswith("nanocct")
                 or dep_name in {
                     "mypy",
                     "black",
@@ -832,7 +1122,21 @@ async def _install_from_github(
             ):
                 continue
 
-            install_reqs.append(dep)
+            # The test environment may preinstall a package at a version the
+            # build123d branch pins differently (CI installs the latest pytest,
+            # while dev requires pytest < 9.2). micropip refuses to change such
+            # a package unless asked to reinstall it.
+            if _requirement_needs_reinstall(dep):
+                reinstall_reqs.append(dep)
+            else:
+                install_reqs.append(dep)
+
+        if reinstall_reqs:
+            await _platform_install(
+                reinstall_reqs,
+                constraints=constraints,
+                reinstall=True,
+            )
 
         if install_reqs:
             await _platform_install(

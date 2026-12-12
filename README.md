@@ -24,6 +24,14 @@ see [this code](build123d/test.py).
 use [the Pyodide REPL](https://pyodide.org/en/stable/examples/console_webworker.html)
 and follow the intructions at the top of [the test bootstrapping script](build123d/test_bootstrap_browser.py).
 
+The bootstrap works with both the stable build123d releases (which use the
+`cadquery-ocp` bindings) and the `dev` branch (which uses `nanocct`). On `dev`,
+bootstrap installs a WebAssembly build of nanocct. Until upstream publishes
+one with a release, it uses the pinned wheel attached to
+[this repository's releases](https://github.com/yeicor/OCP.wasm/releases);
+once a PyPI or upstream GitHub release provides a matching `wasm32` wheel it is
+preferred automatically.
+
 Check out the [Pyodide docs](https://pyodide.org/en/stable/) to integrate OCP.wasm into your own
 applications. Or look at the [projects using OCP.wasm](#projects-using-ocpwasm) below for inspiration.
 

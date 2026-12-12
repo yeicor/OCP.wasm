@@ -233,12 +233,15 @@ jobs:
             pyodide venv .venv-pyodide
             . .venv-pyodide/bin/activate
 
-            # Install the just-built wheels. They WILL be used for the dev tests.
-            # If stable requests older versions, they will be installed on top of the dev wheels from PyPI, which is fine.
+            # Install the just-built wheels and keep them: the integration tests
+            # below exercise these exact binaries instead of downloading releases.
+            # build123d dev additionally needs a nanocct wasm wheel, which the
+            # bootstrap downloads (this variable only affects the OCP wheels).
             for whl in ../_wheels/*.whl; do
                 pip install "$whl"
             done
-            pip install pytest pytest-benchmark iniconfig pyparsing svgwrite font-fetcher pluggy
+            pip install pytest pytest-benchmark iniconfig pyparsing svgwrite pluggy
+            export _build123d_bootstrap_skip_ocp_install=true
 
             # XXX: There is a bug causing async tests to stop at a random point,
             # so retry until the output contains the proper completion statement

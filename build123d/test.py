@@ -12,9 +12,6 @@ async def main():
         branch = "github:" + branch  # Force using the sources that include tests
 
     os.environ["_install_build123d_from_github_also_optional"] = "true"
-    if branch == "github:dev":
-        # For the dev branch we must force the built wheel (otherwise we are not testing them!)
-        os.environ["_build123d_bootstrap_skip_ocp_install"] = "true"
 
     if sys.platform == "emscripten":
         import pyodide.http
@@ -72,123 +69,241 @@ async def main():
         _old_urlretrieve = urllib.request.urlretrieve
         urllib.request.urlretrieve = _new_urlretrieve
 
-        import warnings
+        # Pyodide has no system fonts. Use the DejaVu fonts shipped with
+        # matplotlib, registered under one family with all four faces, and
+        # alias the names the tests and examples ask for.
+        await micropip.install("matplotlib")
 
-        await micropip.install(["font-fetcher", "pluggy"])
-        from font_fetcher.ocp import install_ocp_font_hook  # type: ignore
-        from OCP.Font import (  # type: ignore
-            Font_FA_Regular,
-            Font_FontMgr,
-            Font_SystemFont,
-        )
-        from OCP.TCollection import TCollection_AsciiString  # type: ignore
+        import matplotlib
+        from pathlib import Path
 
-        _real_font_mgr = Font_FontMgr.GetInstance_s()
-        install_ocp_font_hook(
-            renames={
-                "Arial": "DejaVu Sans",
-                "build123d": "DejaVu Sans",
-                "Source Sans 3 Black": "DejaVu Sans",
-                "Source Sans 3": "DejaVu Sans",
-                "FreeSerif": "DejaVu Sans",
-            },
-            exact_match=False,
-        )
-        _wrapped_font_mgr = Font_FontMgr.GetInstance_s()
-        _font_mgr_cls = type(_wrapped_font_mgr)
-        _orig_find_font_full = _font_mgr_cls.find_font_full
+        import build123d.text as _build123d_text
 
-        from OCP.Font import Font_StrictLevel  # type: ignore
+        FontManager = _build123d_text.FontManager
 
-        @staticmethod
-        def _fallback_find_font_full(
-            theFontName, theStrictLevel, theFontAspect, theDoFailMsg
-        ):
-            font_t = _orig_find_font_full(
-                theFontName, theStrictLevel, theFontAspect, theDoFailMsg
+        if _build123d_text.Font_FontMgr.__module__.startswith("nanocct"):
+            from nanocct.Font import (  # type: ignore
+                Font_FA_Bold,
+                Font_FA_BoldItalic,
+                Font_FA_Italic,
+                Font_FA_Regular,
             )
-            if font_t is not None:
-                return font_t
-            for default_name in ["DejaVu Sans", "singleline"]:
-                fallback = _real_font_mgr.FindFont(
-                    TCollection_AsciiString(default_name),
-                    Font_StrictLevel.Font_StrictLevel_Strict,
-                    theFontAspect,
-                    False,
-                )
-                if fallback is not None:
-                    return fallback
-            avail = _real_font_mgr.GetAvailableFonts()
-            if avail and len(avail) > 0:
-                return avail[0]
-            return None
-
-        _font_mgr_cls.find_font_full = _fallback_find_font_full
-        font_path = os.path.join(
-            extracted_dir,
-            "src",
-            "build123d",
-            "data",
-            "fonts",
-            "reliefsingleline",
-            "ReliefSingleLineCAD-Regular.ttf",
-        )
-        if os.path.isfile(font_path):
-            _font_t = Font_SystemFont(TCollection_AsciiString("singleline"))
-            _font_t.SetFontPath(Font_FA_Regular, TCollection_AsciiString(font_path))
-            _font_t.SetSingleStrokeFont(True)
-            _real_font_mgr.RegisterFont(_font_t, True)
+            from nanocct.Font import Font_SystemFont  # type: ignore
+            from nanocct.TCollection import (  # type: ignore
+                TCollection_AsciiString,
+            )
         else:
-            warnings.warn(f"Embedded build123d font file not found: {font_path}")
+            from OCP.Font import (  # type: ignore
+                Font_FA_Bold,
+                Font_FA_BoldItalic,
+                Font_FA_Italic,
+                Font_FA_Regular,
+                Font_SystemFont,
+            )
+            from OCP.TCollection import TCollection_AsciiString  # type: ignore
 
-        def _new_subprocess_run(cmd, *args, **kwargs):
-            if cmd[0] == sys.executable and cmd[1] == "-c":
-                import contextlib
-                import io
-                import re
-                import subprocess
+        _font_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        _dejavu = Font_SystemFont(TCollection_AsciiString("DejaVu Sans"))
 
-                code = cmd[2]
+        for _aspect, _filename in (
+            (Font_FA_Regular, "DejaVuSans.ttf"),
+            (Font_FA_Bold, "DejaVuSans-Bold.ttf"),
+            (Font_FA_Italic, "DejaVuSans-Oblique.ttf"),
+            (Font_FA_BoldItalic, "DejaVuSans-BoldOblique.ttf"),
+        ):
+            _dejavu.SetFontPath(
+                _aspect,
+                TCollection_AsciiString(str(_font_dir / _filename)),
+            )
 
-                def _inline_file(m):
-                    path_repr = m.group(1)
-                    path = (
-                        path_repr[2:-1]
-                        if path_repr.startswith("r'")
-                        else path_repr[1:-1]
+        def _register_test_fonts(font_manager) -> None:
+            font_manager.RegisterFont(_dejavu, True)
+
+            for _alias in (
+                "Arial",
+                "build123d",
+                "Source Sans 3",
+                "Source Sans 3 Black",
+                "FreeSerif",
+            ):
+                font_manager.AddFontAlias(
+                    TCollection_AsciiString(_alias),
+                    TCollection_AsciiString("DejaVu Sans"),
+                )
+
+        _register_test_fonts(FontManager().manager)
+
+        # test_text.py clears the OCCT font database; restore the test fonts
+        # whenever build123d re-registers the system fonts.
+        _original_register_system_fonts = FontManager.register_system_fonts
+
+        def _register_system_fonts_with_test_fonts(self) -> None:
+            _original_register_system_fonts(self)
+            _register_test_fonts(self.manager)
+
+        FontManager.register_system_fonts = (
+            _register_system_fonts_with_test_fonts
+        )
+
+        # The importer tests download two STEP files. Fetch them through
+        # bootstrap's fetcher, which works in Pyodide and retries through
+        # the CORS proxy, where urllib cannot open HTTPS.
+        import io
+        import tempfile
+        import zipfile
+
+        async def _prefetch_test_assets() -> None:
+            _tmp = Path(tempfile.gettempdir())
+            _stp1 = _tmp / "as1-oc-214.stp"
+
+            if not _stp1.exists():
+                _stp1.write_bytes(
+                    await _bootstrap_module._fetch_bytes(
+                        "https://raw.githubusercontent.com/tpaviot/"
+                        "pythonocc-demos/master/assets/models/as1-oc-214.stp"
                     )
-                    with open(path, encoding="utf-8") as f:
-                        return f"exec({repr(f.read())})"
-
-                code = re.sub(
-                    r"exec\(open\(((?:r)?'[^']+')[^)]*\)\.read\(\)\)",
-                    _inline_file,
-                    code,
                 )
-                stdout = io.StringIO()
-                stderr = io.StringIO()
-                exit_code = 0
-                oldwd = os.getcwd()
-                with (
-                    contextlib.redirect_stdout(stdout),
-                    contextlib.redirect_stderr(stderr),
-                ):
-                    try:
-                        os.chdir(kwargs.get("cwd", oldwd))
-                        exec(code, {})
-                    except Exception as e:
-                        import traceback
 
-                        traceback.print_exc(file=stderr)
-                        stdout.write(str(e) + "\n")
-                        exit_code = 1
-                    finally:
-                        os.chdir(oldwd)
-                return subprocess.CompletedProcess(
-                    cmd, exit_code, stdout=stdout.getvalue(), stderr=stderr.getvalue()
+            _stp2 = (
+                _tmp
+                / "NIST-PMI-STEP-Files"
+                / "nist_ctc_02_asme1_ap242-e2.stp"
+            )
+
+            if not _stp2.exists():
+                _zip_bytes = await _bootstrap_module._fetch_bytes(
+                    "https://www.nist.gov/system/files/documents/noindex/"
+                    "2024/06/19/NIST-PMI-STEP-Files.zip"
                 )
-            else:
+
+                with zipfile.ZipFile(io.BytesIO(_zip_bytes)) as _zip:
+                    _stp2.parent.mkdir(parents=True, exist_ok=True)
+                    _stp2.write_bytes(
+                        _zip.read(
+                            "NIST-PMI-STEP-Files/"
+                            "nist_ctc_02_asme1_ap242-e2.stp"
+                        )
+                    )
+
+        await _prefetch_test_assets()
+
+        # Emscripten cannot fork/exec. build123d's example tests run snippets
+        # with `subprocess.run([sys.executable, "-c", code, *args], ...)`, so
+        # execute those snippets in-process with their own cwd, argv, path,
+        # output capture and viewer-mock cleanup. This mirrors the upstream
+        # tools/wasm_subprocess_shim.py from build123d/nanocct.
+        def _new_subprocess_run(cmd, *args, **kwargs):
+            if not (
+                isinstance(cmd, (list, tuple))
+                and len(cmd) >= 3
+                and cmd[0] == sys.executable
+                and cmd[1] == "-c"
+            ):
                 return _old_subprocess_run(cmd, *args, **kwargs)
+
+            import contextlib
+            import gc
+            import io
+            import subprocess
+            import tempfile
+            import traceback
+
+            code = cmd[2]
+            cwd = kwargs.get("cwd")
+            # subprocess.run switches to text mode on any of these.
+            text = (
+                kwargs.get("text") is True
+                or kwargs.get("universal_newlines") is True
+                or kwargs.get("encoding") is not None
+                or kwargs.get("errors") is not None
+            )
+
+            old_cwd = os.getcwd()
+            old_argv = sys.argv[:]
+            old_path = sys.path[:]
+            old_mocks = {
+                key: sys.modules.get(key)
+                for key in ("ocp_viewer", "ocp_vscode", "tcv_screenshots")
+            }
+            before_mods = set(sys.modules)
+            out = io.StringIO()
+            err = io.StringIO()
+            namespace = {"__name__": "__main__"}
+            return_code = 0
+
+            try:
+                sys.argv = ["-c", *cmd[3:]]
+
+                if cwd is not None:
+                    os.chdir(cwd)
+
+                if "" not in sys.path[:1]:
+                    sys.path.insert(0, "")
+
+                with (
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    exec(compile(code, "<string>", "exec"), namespace)
+            except SystemExit as exc:
+                return_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+            except BaseException:
+                traceback.print_exc(file=err)
+                return_code = 1
+            finally:
+                namespace.clear()
+                os.chdir(old_cwd)
+                sys.argv[:] = old_argv
+                sys.path[:] = old_path
+
+                for key, previous in old_mocks.items():
+                    if previous is None:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = previous
+
+                temp_root = os.path.realpath(tempfile.gettempdir())
+
+                for name in set(sys.modules) - before_mods:
+                    module_file = getattr(sys.modules.get(name), "__file__", None)
+
+                    if isinstance(module_file, str):
+                        real_path = os.path.realpath(module_file)
+
+                        if (
+                            real_path.startswith(temp_root)
+                            or "/examples/" in real_path
+                            or "/docs/" in real_path
+                        ):
+                            sys.modules.pop(name, None)
+
+                gc.collect()
+
+            stdout_value = out.getvalue()
+            stderr_value = err.getvalue()
+
+            if not text:
+                stdout_value = stdout_value.encode("utf-8")
+                stderr_value = stderr_value.encode("utf-8")
+
+            if kwargs.get("check") and return_code != 0:
+                raise subprocess.CalledProcessError(
+                    return_code,
+                    cmd,
+                    output=stdout_value,
+                    stderr=stderr_value,
+                )
+
+            return subprocess.CompletedProcess(
+                cmd,
+                return_code,
+                stdout=stdout_value,
+                stderr=stderr_value,
+            )
 
         import subprocess
 
@@ -211,6 +326,10 @@ async def main():
                 "--ignore=tests/test_direct_api/test_jupyter.py",  # build123d <= v0.10.0
                 "--ignore=tests/test_direct_api/test_vtk_poly_data.py",  # build123d <= v0.10.0
                 # Skip some tests that are known to be flaky or crash in the Emscripten environment, likely due to differences in floating-point behavior, missing threading, or other platform-specific issues. These should be investigated and fixed eventually, but for now this allows us to use tests to catch regressions in the Emscripten environment without being blocked by these known issues.
+                # test_tutorials_bicycle_tire rebuilds the whole tire for
+                # every step of the tutorial; under Wasm it takes longer than
+                # the rest of the suite combined (upstream leaves it out of
+                # its wasm wheel tests too).
                 "-k=not ("
                 "test_tan3_2 or test_set or "
                 "(TestCadObjects and test_edge_wrapper_radius) or "
@@ -218,7 +337,8 @@ async def main():
                 "TestMaterialGltfExport or "
                 "test_double_tangent_arc or "
                 "isolated_between_threads or "
-                "test_unnamed_component"
+                "test_unnamed_component or "
+                "test_tutorials_bicycle_tire"
                 ")",
             ]
         )
