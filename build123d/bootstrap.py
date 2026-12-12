@@ -599,7 +599,7 @@ async def _resolve_github_plan(ref: str) -> InstallPlan:
     )
 
     pyproject_url = (
-        f"https://raw.githubusercontent.com/gumyr/build123d/{ref}/pyproject.toml"
+        f"https://raw.githubusercontent.com/build123d/build123d/{ref}/pyproject.toml"
     )
 
     content = await _fetch_text(pyproject_url)
@@ -1041,7 +1041,7 @@ async def _install_from_github(
 
     import tomllib
 
-    zip_url = f"https://github.com/gumyr/build123d/archive/{ref}.zip"
+    zip_url = f"https://github.com/build123d/build123d/archive/{ref}.zip"
 
     logger.debug("Downloading %s", zip_url)
 
