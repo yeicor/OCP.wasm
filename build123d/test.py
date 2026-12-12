@@ -4,6 +4,51 @@ import os
 import sys
 
 
+def _patch_micropip_to_skip_eager_dynlib_loading() -> None:
+    """Stop Pyodide from eagerly loading wheel shared libraries.
+
+    Inside a ``pyodide venv`` (i.e. Pyodide hosted by Node) awaiting
+    ``loadDynlib`` from Python deadlocks: the emscripten ``dlopen`` promise
+    never resumes, so ``micropip.install`` hangs forever while installing
+    numpy, nanocct or OCP. Importing the same wheel later works because
+    Pyodide's import hook loads the library on demand.
+
+    Pyodide's installer gets the list of libraries to load right after
+    unpacking a wheel, so return an empty list: everything else (dependency
+    resolution, checksums, bookkeeping) stays in Pyodide and micropip. This
+    only applies to the test harness; browser bootstraps keep the regular,
+    eager install path.
+    """
+
+    try:
+        import js  # type: ignore
+        from pyodide import _package_loader  # type: ignore
+        from pyodide.ffi import to_js  # type: ignore
+
+        if getattr(js, "process", None) is None:  # pragma: no cover - browser
+            return
+    except Exception:  # pragma: no cover - not running in Pyodide, or a
+        # Pyodide update moved the private API patched below. Falling back to
+        # the regular installer keeps runtimes where it works unaffected.
+        logging.getLogger("build123d_test_bootstrap").warning(
+            "Could not disable eager dynamic-library loading in Pyodide; "
+            "installing wheels the regular way.",
+            exc_info=True,
+        )
+        return
+
+    original_unpack_buffer = _package_loader.unpack_buffer
+
+    def unpack_buffer(buffer, **kwargs):
+        kwargs["calculate_dynlibs"] = False
+        original_unpack_buffer(buffer, **kwargs)
+        # Pyodide iterates over the returned libraries; none means "load
+        # nothing now" and the import hook takes over on first import.
+        return to_js([])
+
+    _package_loader.unpack_buffer = unpack_buffer
+
+
 async def main():
     branch = os.environ.get("BUILD123D_BRANCH") or (
         sys.argv[1] if len(sys.argv) > 1 else "dev"
@@ -15,6 +60,8 @@ async def main():
 
     if sys.platform == "emscripten":
         import pyodide.http
+
+        _patch_micropip_to_skip_eager_dynlib_loading()
 
         _orig_pyfetch = pyodide.http.pyfetch
 
